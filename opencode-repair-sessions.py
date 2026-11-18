@@ -242,7 +242,6 @@ def resolve_project_id(cur, db_dir):
     for sql in (
         "SELECT project_id FROM project_directory WHERE lower(directory) = lower(?)",
         "SELECT id FROM project WHERE lower(worktree) = lower(?)",
-        "SELECT project_id FROM workspace WHERE lower(directory) = lower(?)",
     ):
         row = cur.execute(sql, (db_dir,)).fetchone()
         if row:
