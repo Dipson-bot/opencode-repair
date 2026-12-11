@@ -10,6 +10,8 @@ Options (also usable as first argument):
   2 backup   -> make a safety copy
   3 export   -> save a chat to a file so I can keep the conversation elsewhere
   4 reset    -> the app is stuck/frozen  =>  close it safely
+  5 port     -> "error occurred while starting the local server" /
+                "port ... is already in use"  =>  fix the saved port
 
 Examples:
   python opencode-repair-sessions.py        (shows the menu)
@@ -17,9 +19,10 @@ Examples:
   python opencode-repair-sessions.py backup
   python opencode-repair-sessions.py export [session_id]
   python opencode-repair-sessions.py reset
+  python opencode-repair-sessions.py port
 """
 
-import sqlite3, shutil, os, datetime, sys, json, subprocess, re, html
+import sqlite3, shutil, os, datetime, sys, json, subprocess, re, html, socket
 
 SEP = os.sep
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -28,10 +31,14 @@ TRANSCRIPT_DIR = os.path.join(TOOLS_DIR, "transcripts")
 HOME = os.environ.get("USERPROFILE") or os.path.expanduser("~")
 OC_DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"), "opencode")
 OC_CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "opencode")
+OC_STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "opencode")
 DB = os.path.join(OC_DATA, "opencode.db")
+# OpenCode 2 background service: saved settings (port, password) and the running service's registration.
+SERVICE_CONFIG = os.path.join(OC_CONFIG, "service.json")
+SERVICE_STATE = os.path.join(OC_STATE, "service.json")
 
-# Executable names used by the OpenCode desktop app and CLI.
-OC_PROCESS_NAMES = ("opencode.exe", "opencode-cli.exe")
+# Executable names used by the OpenCode desktop app, CLI and OpenCode 2 background service.
+OC_PROCESS_NAMES = ("opencode.exe", "opencode-cli.exe", "opencode-pty.exe")
 
 
 class Cancelled(Exception):
@@ -557,6 +564,130 @@ def mode_kill():
 
 
 # --------------------------------------------------------------------------
+# Mode 5: OpenCode 2 "port ... is already in use" when starting
+# --------------------------------------------------------------------------
+# Older 2.x builds used port 49374 on Windows. Windows (Hyper-V / WSL / WinNAT) often reserves
+# that range at boot, so binding fails even though nothing listens there. Newer builds pick a
+# safe default, but a port saved in service.json keeps the old one. Removing only that key fixes
+# it without touching models, providers or chats.
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def port_free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def process_name(pid):
+    try:
+        out = subprocess.run(["tasklist", "/FI", "PID eq %s" % pid, "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        parts = [p.strip('"') for p in line.split('","')]
+        if len(parts) >= 2 and parts[1] == str(pid):
+            return parts[0]
+    return None
+
+
+def port_owner(port):
+    """(pid, name) of the process listening on 127.0.0.1/0.0.0.0:port, or None."""
+    try:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(port):
+            return parts[4], process_name(parts[4]) or "unknown program"
+    return None
+
+
+def mode_port():
+    cfg = read_json(SERVICE_CONFIG)
+    reg = read_json(SERVICE_STATE)
+    pinned = cfg.get("port") if isinstance(cfg, dict) else None
+    m = re.search(r":(\d+)/?$", str(reg.get("url", ""))) if isinstance(reg, dict) else None
+    reg_port = int(m.group(1)) if m else None
+    reg_pid = reg.get("pid") if isinstance(reg, dict) else None
+    reg_alive = bool(reg_pid) and (process_name(reg_pid) or "").lower() in OC_PROCESS_NAMES
+
+    if cfg is None and reg is None:
+        print("[OK] No OpenCode 2 service settings found. This fix is for OpenCode 2's")
+        print("     'An error occurred while starting the local server' screen.")
+        return
+
+    print("  Saved service port : %s" % (pinned or "none (OpenCode picks its default)"))
+    if reg_port:
+        print("  Last service record: port %s, %s" % (reg_port, "running" if reg_alive else "not running (leftover)"))
+
+    fixes = []
+    if pinned:
+        if port_free(pinned):
+            print("\n  Port %s is free right now." % pinned)
+        else:
+            owner = port_owner(pinned)
+            if owner:
+                print("\n  Port %s is taken by: %s (PID %s)" % (pinned, owner[1], owner[0]))
+            else:
+                print("\n  Port %s is blocked by Windows (reserved, nothing is using it)." % pinned)
+                print("  This is the usual cause of the 'already in use' error.")
+        fixes.append("remove the saved port %s from service.json (keeps your password and other settings)" % pinned)
+    if reg is not None and not reg_alive:
+        fixes.append("remove the leftover service record (OpenCode writes a new one when it starts)")
+
+    if not fixes:
+        print("\n[OK] Nothing saved that would cause the port error.")
+        print("     If it still happens, restart Windows (it frees reserved ports) and open OpenCode again.")
+        return
+
+    if opencode_processes():
+        print("\n  OpenCode must be closed first.")
+        mode_kill()
+        if opencode_processes():
+            print("Nothing was changed.")
+            return
+
+    print("\n  About to:")
+    for f in fixes:
+        print("    - %s" % f)
+    if ask("  Go ahead? [Y/n] -> ").lower() not in ("", "y", "yes"):
+        print("Cancelled. Nothing was changed.")
+        return
+
+    dest = os.path.join(BACKUP_DIR, "service-before-port-fix-" + now_stamp())
+    os.makedirs(dest, exist_ok=True)
+    for src, name in ((SERVICE_CONFIG, "config-service.json"), (SERVICE_STATE, "state-service.json")):
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(dest, name))
+    print("\n[OK] Safety copy saved -> %s" % dest)
+
+    if pinned:
+        del cfg["port"]
+        with open(SERVICE_CONFIG, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+        print("[OK] Saved port removed. OpenCode will use its safe default port.")
+    if reg is not None and not reg_alive:
+        os.remove(SERVICE_STATE)
+        print("[OK] Leftover service record removed.")
+    print("\n[OK] Done. Open OpenCode again (or press Restart on the error screen).")
+    print("     Your chats, models and settings were not touched.")
+
+
+# --------------------------------------------------------------------------
 # Main menu
 # --------------------------------------------------------------------------
 
@@ -586,6 +717,8 @@ def main():
         banner(); run(mode_export, sys.argv[2] if len(sys.argv) > 2 else None); return
     if mode in ("kill", "reset"):
         banner(); run(mode_kill); return
+    if mode == "port":
+        banner(); run(mode_port); return
     if mode in ("-h", "--help", "help"):
         print(__doc__); return
     if mode:
@@ -604,6 +737,8 @@ def main():
     print("        my conversation to continue it elsewhere)")
     print("  4. The app is stuck/frozen  ->  RESTART the app safely")
     print("       (close it without losing any chats)")
+    print("  5. OpenCode says 'error occurred while starting the local server'")
+    print("     or 'port ... is already in use'  ->  FIX the saved port")
     print("  q. Quit")
     print()
     while True:
@@ -622,6 +757,8 @@ def main():
             run(mode_export)
         elif choice == "4":
             run(mode_kill)
+        elif choice == "5":
+            run(mode_port)
         else:
             print("  Invalid choice.")
         print()

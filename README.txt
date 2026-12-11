@@ -21,7 +21,7 @@ HOW TO OPEN THE TOOL:
 --------------------------------------------------------------------------------
    1. Double-click the file:  opencode-repair-sessions.bat
    2. A black window opens. This is normal.
-   3. It asks you what's wrong. You type a number (1, 2, 3 or 4) and press Enter.
+   3. It asks you what's wrong. You type a number (1 to 5) and press Enter.
    4. The window shows you what happened. When it says "press any key",
       press any key to close it.
 
@@ -83,6 +83,24 @@ WHAT TO DO:
       The tool automatically finds that laptop's own chats - no setup needed.
 
 
+SITUATION 6  -  "OpenCode shows 'Something went wrong - An error occurred while
+                 starting the local server' / 'port 49374 ... is already in use'"
+--------------------------------------------------------------------------------
+WHY IT HAPPENS:
+   OpenCode 2 runs a small background server on a port. Older versions saved
+   port 49374, and Windows often reserves that port range at start-up, so the
+   server can't use it even though nothing else is running there.
+   Deleting OpenCode's whole config "fixes" it but also wipes your models and
+   settings - you don't need to do that.
+WHAT TO DO:
+   1. Open this helper and type  5.
+   2. It shows the saved port and what is blocking it, and offers to close
+      OpenCode if it is open (type  y).
+   3. Press Enter to confirm. It removes ONLY the saved port (a copy goes into
+      the "backups" folder first). Your chats, models and settings stay.
+   4. Open OpenCode again (or press Restart on the error screen).
+
+
 WHERE YOUR CHATS LIVE (for the curious)
 --------------------------------------------------------------------------------
    All chats are stored in this file, and it is never deleted when you close
@@ -96,6 +114,6 @@ WHERE YOUR CHATS LIVE (for the curious)
 ONE MORE IMPORTANT RULE
 --------------------------------------------------------------------------------
    For SITUATION 1 only: OpenCode must be fully closed while the helper fixes
-   the chats. For situations 2, 3 and 4 the helper works even while OpenCode
+   the chats. For situations 2, 3, 4 and 6 the helper works even while OpenCode
    is open.
 ================================================================================
