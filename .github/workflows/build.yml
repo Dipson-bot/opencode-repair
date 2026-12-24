@@ -1,0 +1,70 @@
+name: build
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: OpenCode-Repair-Windows-x64.zip }
+          - { os: ubuntu-22.04, name: OpenCode-Repair-Linux-x64.tar.gz }
+          - { os: ubuntu-22.04-arm, name: OpenCode-Repair-Linux-arm64.tar.gz }
+          - { os: macos-15, name: OpenCode-Repair-Mac-Apple-Silicon.zip }
+          - { os: macos-15-intel, name: OpenCode-Repair-Mac-Intel.zip }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env: { MACOSX_DEPLOYMENT_TARGET: "11.0", PYTHONIOENCODING: utf-8 }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0 libxkbcommon-dev libwayland-dev xvfb imagemagick fonts-dejavu-core fonts-noto-cjk
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Repairs a real OpenCode installation
+        run: |
+          npm install -g @opencode/cli
+          python tests/with_opencode.py target/release/opencode-repair opencode
+      - name: Opens its window and stays light
+        run: |
+          run=""; if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a -s '-screen 0 1280x860x24'"; fi
+          eval "$run python tests/window.py target/release/opencode-repair window.png" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Package
+        run: |
+          mkdir dist
+          case "$RUNNER_OS" in
+            Windows) cp target/release/opencode-repair.exe "dist/OpenCode Repair.exe"; cp README.md dist; cd dist; 7z a ../${{ matrix.name }} . ;;
+            Linux) cp target/release/opencode-repair README.md dist; tar czf ${{ matrix.name }} -C dist . ;;
+            macOS) ./assets/mac-app.sh target/release/opencode-repair "dist/OpenCode Repair.app"; ditto -c -k --keepParent "dist/OpenCode Repair.app" ${{ matrix.name }} ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}" }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "picture-${{ matrix.os }}", path: window.png, if-no-files-found: ignore }
+  release:
+    # Only when every system above passed.
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: "OpenCode-Repair-*", merge-multiple: true, path: files }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          (cd files && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" files/* --title "OpenCode Repair ${GITHUB_REF_NAME#v}" --notes-file CHANGELOG.md
