@@ -5,19 +5,25 @@ mod doctor;
 mod extra;
 mod look;
 mod system;
+mod usage;
 mod window;
 
 use crate::core::{count, Chat, Limit, MissingFolder, Paths, PortReport, PortUse, Res};
 use crate::doctor::Plan;
 use crate::extra::{size_text, BadFile, Backup, Hidden, Space};
-use crate::look::{bullet, card, main_button, row, rows, GOOD, WARN};
+use crate::look::{bullet, card, halves, main_button, row, BRAND, GOOD, WARN};
 use crate::system::{Os, Proc};
+use crate::usage::{Free, Usage};
 use chrono::{Local, TimeZone};
 use egui::{Color32, RichText};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How much of a chat to copy: about 15,000 tokens, which every current assistant accepts.
+const HANDOFF: usize = 60_000;
 
 type Work = Box<dyn FnOnce(&Paths) -> Res<String> + Send>;
 
@@ -27,6 +33,10 @@ enum Job {
     Examine,
     Repair,
     Run(Work),
+    /// Look for this text inside the chats.
+    Find(String),
+    /// Put the chat on the clipboard, for another assistant.
+    Copy(Chat),
 }
 
 /// The "Find and fix problems" window.
@@ -57,6 +67,7 @@ struct Data {
     missing: Vec<MissingFolder>,
     hidden: Hidden,
     version_1: bool,
+    usage: Usage,
 }
 
 fn now() -> i64 {
@@ -72,6 +83,8 @@ fn read_data(p: &Paths) -> Res<Data> {
         missing: core::missing_folders(&c)?,
         hidden: extra::hidden(&c)?,
         version_1: core::is_version_1(&c),
+        // Only statistics: an unknown database version must not hide the chats and repairs.
+        usage: usage::read(&c, now()).unwrap_or_default(),
     })
 }
 
@@ -104,6 +117,9 @@ struct Shared {
     want_space: bool,
     doctor: Doctor,
     focused: bool,
+    /// The searched text, and where it was found.
+    found: Option<(String, HashMap<String, String>)>,
+    copy: Option<String>,
 }
 
 fn worker(paths: Paths, shared: Arc<Mutex<Shared>>, jobs: std::sync::mpsc::Receiver<Job>, ctx: egui::Context) {
@@ -182,6 +198,22 @@ fn worker(paths: Paths, shared: Arc<Mutex<Shared>>, jobs: std::sync::mpsc::Recei
                 s.message = Some(result);
                 s.want_space |= s.space.is_some();
             }
+            Ok(Job::Find(text)) => {
+                let result = core::search(&paths, &text);
+                let mut s = shared.lock().unwrap();
+                match result {
+                    Ok(hits) => s.found = Some((text, hits)),
+                    Err(e) => s.message = Some(Err(e)),
+                }
+            }
+            Ok(Job::Copy(chat)) => {
+                let result = core::handoff(&paths, &chat, HANDOFF);
+                let mut s = shared.lock().unwrap();
+                s.message = Some(result.map(|text| {
+                    s.copy = Some(text);
+                    format!("\"{}\" is copied. Paste it into any other assistant to carry on there.", chat.title)
+                }));
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -191,10 +223,16 @@ fn worker(paths: Paths, shared: Arc<Mutex<Shared>>, jobs: std::sync::mpsc::Recei
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Overview,
-    Folders,
+    Activity,
     Chats,
+    Folders,
     Storage,
     Backups,
+}
+
+impl Tab {
+    const ALL: [(Tab, &'static str); 6] =
+        [(Tab::Overview, "Overview"), (Tab::Chats, "Chats"), (Tab::Activity, "Activity"), (Tab::Folders, "Missing folders"), (Tab::Storage, "Storage"), (Tab::Backups, "Backups")];
 }
 
 struct Confirm {
@@ -210,9 +248,27 @@ struct App {
     jobs: Sender<Job>,
     tab: Tab,
     search: String,
+    /// When the search text last changed.
+    typed: Option<Instant>,
+    helpers: bool,
     confirm: Option<Confirm>,
     asian: look::Asian,
     titles_of: usize,
+}
+
+fn ago(at: i64) -> String {
+    match (now() - at) / 60_000 {
+        m if m < 2 => "just now".into(),
+        m if m < 60 => format!("{m} minutes ago"),
+        m if m < 48 * 60 => format!("{} ago", count(m as usize / 60, "hour")),
+        m => format!("{} days ago", m / 1440),
+    }
+}
+
+/// The last two parts of a folder say which project it is.
+fn short(dir: &str) -> String {
+    let parts: Vec<&str> = dir.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    if parts.len() > 2 { format!(".../{}", parts[parts.len() - 2..].join("/")) } else { dir.into() }
 }
 
 fn wait_text(ms: i64) -> String {
@@ -222,13 +278,17 @@ fn wait_text(ms: i64) -> String {
 
 impl App {
     fn new(ctx: &egui::Context) -> Self {
-        look::apply(ctx);
         let paths = Paths::detect();
         let shared = Arc::new(Mutex::new(Shared { busy: true, ..Default::default() }));
         let (jobs, rx) = channel();
         let (p, s, ctx) = (paths.clone(), shared.clone(), ctx.clone());
+        look::apply(&ctx);
         std::thread::spawn(move || worker(p, s, rx, ctx));
-        App { paths, shared, jobs, tab: Tab::Overview, search: String::new(), confirm: None, asian: Default::default(), titles_of: 0 }
+        App::with(paths, shared, jobs)
+    }
+
+    fn with(paths: Paths, shared: Arc<Mutex<Shared>>, jobs: Sender<Job>) -> Self {
+        App { paths, shared, jobs, tab: Tab::Overview, search: String::new(), typed: None, helpers: false, confirm: None, asian: Default::default(), titles_of: 0 }
     }
 
     fn run(&self, job: impl FnOnce(&Paths) -> Res<String> + Send + 'static) {
@@ -246,7 +306,6 @@ impl App {
 
     /// Problems first, then the things that are fine.
     fn overview(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let running = !snap.procs.is_empty();
         let port_bad = snap.port.as_ref().map_or(true, |r| r.fix.as_ref().is_some_and(|f| f.change_port));
         let limited = snap.data.as_ref().as_ref().is_ok_and(|d| d.limit != Limit::None);
 
@@ -254,17 +313,33 @@ impl App {
             + snap.bad_files.len()
             + usize::from(port_bad)
             + usize::from(snap.proxy);
-        ui.heading(match found {
+        let title = match found {
             0 => "OpenCode looks healthy".to_string(),
             1 => "1 thing needs attention".to_string(),
             n => format!("{n} things need attention"),
-        });
-        ui.label(RichText::new("Something wrong and you don't know what? One click checks everything. You see the list before anything changes.").weak());
-        if ui.add(main_button("Find and fix problems").min_size(egui::vec2(200.0, 38.0))).clicked() {
+        };
+        if look::hero(ui, &title, "One click checks everything. You see the list before anything changes.", "Find and fix problems") {
             let _ = self.jobs.send(Job::Examine);
         }
-        ui.add_space(10.0);
 
+        // Problems on the left, facts on the right. Without problems, the facts take both sides.
+        halves(ui, |ui, half| match (half, found) {
+            (0, 0) => self.status(ui, snap, port_bad, limited),
+            (0, _) => self.problems(ui, snap, port_bad, limited),
+            _ => {
+                if let (Ok(d), false) = (&*snap.data, limited) {
+                    self.free_card(ui, &d.usage.free);
+                }
+                if found > 0 {
+                    self.status(ui, snap, port_bad, limited);
+                }
+                self.recent(ui, snap);
+            }
+        });
+    }
+
+    fn problems(&mut self, ui: &mut egui::Ui, snap: &Snapshot, port_bad: bool, limited: bool) {
+        let running = !snap.procs.is_empty();
         if port_bad {
             self.port_card(ui, &snap.port, running);
         }
@@ -297,8 +372,11 @@ impl App {
             });
         }
 
-        ui.label(RichText::new("Status").strong());
-        rows(ui, |ui| {
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui, snap: &Snapshot, port_bad: bool, limited: bool) {
+        let running = !snap.procs.is_empty();
+        card(ui, Color32::GRAY, "Status", |ui| {
             if running {
                 let mb = snap.procs.iter().map(|p| p.memory).sum::<u64>() / 1_000_000;
                 row(ui, GOOD, "OpenCode", &format!("Running, using {mb} MB of memory. Slow or frozen? Close and reopen it."), |ui| {
@@ -339,6 +417,102 @@ impl App {
                         self.tab = Tab::Storage;
                     }
                 });
+                let last = snap.backups.first().map(|b| b.saved);
+                let old = last.is_none_or(|t| now() - t > 14 * 86_400_000);
+                row(ui, if old { WARN } else { GOOD }, "Last backup", &last.map_or("None yet".into(), ago), |ui| {
+                    if ui.button("Back up now").clicked() {
+                        self.run(save_backup);
+                    }
+                });
+            }
+        });
+    }
+
+    fn free_card(&mut self, ui: &mut egui::Ui, free: &Free) {
+        if free.today == 0 && free.range.is_none() {
+            return;
+        }
+        card(ui, Color32::GRAY, "Free models today", |ui| {
+            ui.label(RichText::new(count(free.today, "answer")).size(24.0).strong());
+            if let Some((low, high, times)) = free.range {
+                let near = free.today >= low;
+                look::meter(ui, free.today as f32 / high as f32, if near { WARN } else { BRAND });
+                ui.label(format!("The last {times} times, the free limit came after {low} to {high} answers. OpenCode does not publish the exact number."));
+                if near {
+                    ui.label("You have reached that range, so it can come at any moment.");
+                }
+            }
+            if let Some(at) = free.refill.and_then(|t| Local.timestamp_millis_opt(t).single()) {
+                ui.label(RichText::new(format!("Starts again at {}.", at.format("%H:%M"))).weak());
+            }
+        });
+    }
+
+    /// The newest chats, one click away from another assistant.
+    fn recent(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let Ok(d) = &*snap.data else { return };
+        card(ui, Color32::GRAY, "Latest chats", |ui| {
+            for c in d.chats.iter().filter(|c| !c.subagent && !c.archived).take(5) {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.copy_button(ui, c);
+                        ui.label(RichText::new(ago(c.updated)).weak());
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(&c.title).truncate());
+                        });
+                    });
+                });
+            }
+        });
+    }
+
+    fn copy_button(&self, ui: &mut egui::Ui, chat: &Chat) {
+        if ui.button("Copy").on_hover_text("Copy this chat to carry on in another assistant").clicked() {
+            let _ = self.jobs.send(Job::Copy(chat.clone()));
+        }
+    }
+
+    fn activity(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let Ok(d) = &*snap.data else { return };
+        let u = &d.usage;
+        ui.label("Counted from the chats on this computer, with what helps when a model fails.");
+        halves(ui, |ui, half| {
+            if half == 0 {
+                let total: usize = u.days.iter().map(|d| d.1).sum();
+                card(ui, Color32::GRAY, &format!("{} in the last {} days", count(total, "answer"), usage::DAYS), |ui| {
+                    let days: Vec<_> = u.days.iter().map(|(d, n)| (d.format("%-d").to_string(), format!("{}: {}", d.format("%A %-d %B"), count(*n, "answer")), *n)).collect();
+                    look::bars(ui, &days);
+                });
+                self.free_card(ui, &u.free);
+                if !u.models.is_empty() {
+                    card(ui, Color32::GRAY, "Models you used", |ui| {
+                        for m in u.models.iter().take(8) {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if m.failed > 0 {
+                                        ui.label(RichText::new(format!("{} failed", m.failed)).color(WARN));
+                                    }
+                                    ui.label(count(m.answers, "answer"));
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.add(egui::Label::new(RichText::new(&m.name).weak()).truncate());
+                                    });
+                                });
+                            });
+                        }
+                    });
+                }
+            } else if u.troubles.is_empty() {
+                card(ui, GOOD, "No errors", |ui| {
+                    ui.label(format!("Every model answered without an error in the last {} days.", usage::DAYS));
+                });
+            } else {
+                for t in &u.troubles {
+                    card(ui, if t.over { Color32::GRAY } else { WARN }, t.title, |ui| {
+                        let times = if t.count == 1 { "Once".into() } else { format!("{} times, last", t.count) };
+                        ui.label(RichText::new(format!("{}. {times} {}.", t.model, ago(t.last))).weak());
+                        ui.label(if t.over { "Solved: this model has answered since." } else { t.advice });
+                    });
+                }
             }
         });
     }
@@ -398,45 +572,49 @@ impl App {
         if space.iter().all(|s| s.1 == 0) {
             ui.label("Nothing to free up.");
         }
-        for kind in Space::ALL {
-            let bytes = space.iter().find(|s| s.0 == kind).map_or(0, |s| s.1);
-            if bytes == 0 {
-                continue;
+        let found: Vec<_> = Space::ALL.into_iter().filter_map(|k| space.iter().find(|s| s.0 == k && s.1 > 0)).collect();
+        halves(ui, |ui, half| {
+            for &&(kind, bytes) in found.iter().skip(half).step_by(2) {
+                let (title, about, action) = kind.text();
+                let big = bytes > 200_000_000;
+                card(ui, if big { WARN } else { Color32::GRAY }, &format!("{title}: {}", size_text(bytes)), |ui| {
+                    ui.label(about);
+                    if self.fix_button(ui, running, action) {
+                        self.confirm = Some(Confirm {
+                            title: "Free up space?",
+                            text: format!("{title}, {}.\n\n{about}", size_text(bytes)),
+                            button: action,
+                            job: Box::new(move |p| ensure_closed().and_then(|_| extra::clean(p, kind))),
+                        });
+                    }
+                });
             }
-            let (title, about, action) = kind.text();
-            let big = bytes > 200_000_000;
-            card(ui, if big { WARN } else { Color32::GRAY }, &format!("{title}: {}", size_text(bytes)), |ui| {
-                ui.label(about);
-                if self.fix_button(ui, running, action) {
-                    self.confirm = Some(Confirm {
-                        title: "Free up space?",
-                        text: format!("{title}, {}.\n\n{about}", size_text(bytes)),
-                        button: action,
-                        job: Box::new(move |p| ensure_closed().and_then(|_| extra::clean(p, kind))),
-                    });
-                }
-            });
-        }
+        });
     }
 
     fn backups(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let running = !snap.procs.is_empty();
-        card(ui, Color32::GRAY, "Safety copy", |ui| {
-            let size = std::fs::metadata(self.paths.db()).map_or(0, |m| m.len());
-            ui.label(format!("Copies your chats, settings and logins ({}). Keep the copy private.", size_text(size)));
-            ui.horizontal(|ui| {
-                if ui.add(main_button("Back up now")).clicked() {
-                    self.run(|p| core::backup(p).map(|d| format!("Backup saved: {}", d.display())));
-                }
-                if self.paths.output.is_dir() && ui.button("Open backups folder").clicked() {
-                    self.run(|p| system::open(&p.output).map(|_| "Folder opened.".into()));
-                }
-            });
-        });
-        card(ui, Color32::GRAY, "Is my chat database damaged?", |ui| {
-            ui.label("Worth a check after a crash or a full disk, or if you see \"database disk image is malformed\".");
-            if ui.button("Check for damage").clicked() {
-                self.run(extra::check_damage);
+        halves(ui, |ui, half| {
+            if half == 0 {
+                card(ui, Color32::GRAY, "Safety copy", |ui| {
+                    let size = std::fs::metadata(self.paths.db()).map_or(0, |m| m.len());
+                    ui.label(format!("Copies your chats, settings and logins ({}). Keep the copy private.", size_text(size)));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(main_button("Back up now")).clicked() {
+                            self.run(save_backup);
+                        }
+                        if self.paths.output.is_dir() && ui.button("Open backups folder").clicked() {
+                            self.run(|p| system::open(&p.output).map(|_| "Folder opened.".into()));
+                        }
+                    });
+                });
+            } else {
+                card(ui, Color32::GRAY, "Is my chat database damaged?", |ui| {
+                    ui.label("Worth a check after a crash or a full disk, or if you see \"database disk image is malformed\".");
+                    if ui.button("Check for damage").clicked() {
+                        self.run(extra::check_damage);
+                    }
+                });
             }
         });
         if snap.backups.is_empty() {
@@ -454,7 +632,7 @@ impl App {
                         job: Box::new(move |p| ensure_closed().and_then(|_| extra::restore(p, &file))),
                     });
                 }
-                ui.label(format!("{}  ({})", b.name, size_text(b.bytes)));
+                ui.add(egui::Label::new(format!("{}  ({}, {})", b.name, size_text(b.bytes), ago(b.saved))).truncate());
             });
         }
         if running {
@@ -480,9 +658,9 @@ impl App {
             if !d.others.is_empty() {
                 ui.label(format!("Keep working now: pick a model from {} in OpenCode. These answered recently.", d.others.join(", ")));
             } else {
-                ui.label("Keep working now: connect another provider in OpenCode, or save the chat and continue it elsewhere.");
+                ui.label("Keep working now: connect another provider in OpenCode, or copy the chat and continue it in another assistant.");
             }
-            if ui.button("Save a chat to a file").clicked() {
+            if ui.button("Carry on with a chat elsewhere").clicked() {
                 self.tab = Tab::Chats;
             }
         });
@@ -526,7 +704,7 @@ impl App {
         }
         ui.label("OpenCode can't open these chats because their folder is gone. Choose where the project is now.");
         if running {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.colored_label(WARN, "Close OpenCode before fixing chats, or it may undo the change.");
                 if ui.button("Close OpenCode").clicked() {
                     self.ask_close();
@@ -547,7 +725,7 @@ impl App {
                 }
                 ui.add_enabled_ui(!running, |ui| {
                     for c in m.candidates.iter().take(5) {
-                        if ui.button(format!("Use {}", c.display())).clicked() {
+                        if ui.add(egui::Button::new(format!("Use {}", c.display())).wrap()).clicked() {
                             self.ask_repoint(&m.directory, c.clone());
                         }
                     }
@@ -571,41 +749,88 @@ impl App {
         });
     }
 
-    fn chat_list(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+    fn chat_list(&mut self, ui: &mut egui::Ui, snap: &Snapshot, found: &Option<(String, HashMap<String, String>)>) {
         let Ok(d) = &*snap.data else { return };
-        ui.label("Save a chat as a text file to read it or continue it in another assistant.");
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search by title or folder").desired_width(f32::INFINITY));
-        let find = self.search.to_lowercase();
-        let mut shown = 0;
-        egui::Grid::new("chats").striped(true).num_columns(3).min_col_width(60.0).show(ui, |ui| {
-            for c in d.chats.iter().filter(|c| c.title.to_lowercase().contains(&find) || c.directory.to_lowercase().contains(&find)) {
-                shown += 1;
-                if ui.button("Save").clicked() {
-                    let chat = c.clone();
-                    self.run(move |p| core::export(p, &chat).map(|f| format!("Chat saved: {}", f.display())));
+        ui.label("Copy a chat to carry on in another assistant, or save it as a text file.");
+        let find = self.search.trim().to_string();
+        let field = egui::TextEdit::singleline(&mut self.search).hint_text("Search titles, folders and everything said in a chat").desired_width(f32::INFINITY);
+        if ui.add(field.margin(egui::vec2(10.0, 8.0))).changed() {
+            self.typed = Some(Instant::now());
+        }
+        // Reading every chat waits until the typing stops.
+        if let Some(at) = self.typed {
+            let rest = Duration::from_millis(400).saturating_sub(at.elapsed());
+            if rest.is_zero() {
+                self.typed = None;
+                if find.chars().count() > 1 {
+                    let _ = self.jobs.send(Job::Find(find.clone()));
                 }
-                if c.archived && ui.add_enabled(snap.procs.is_empty(), egui::Button::new("Unarchive")).clicked() {
-                    let id = c.id.clone();
-                    self.run(move |p| ensure_closed().and_then(|_| extra::unarchive(p, &id)));
-                } else if !c.archived {
-                    ui.label(core::fmt_time(c.updated));
-                }
-                ui.vertical(|ui| {
-                    let kind = if c.archived {
-                        "  (archived)"
-                    } else if c.subagent {
-                        "  (helper sub-chat)"
-                    } else {
-                        ""
-                    };
-                    ui.add(egui::Label::new(RichText::new(format!("{}{kind}", c.title)).strong()).truncate());
-                    ui.add(egui::Label::new(RichText::new(format!("{}  |  {}", c.directory, c.model)).small().weak()).truncate());
-                });
-                ui.end_row();
+            } else {
+                ui.ctx().request_repaint_after(rest);
+            }
+        }
+        let inside = found.as_ref().filter(|f| f.0 == find).map(|f| &f.1);
+        let small = find.to_lowercase();
+        let named = |c: &Chat| c.title.to_lowercase().contains(&small) || c.directory.to_lowercase().contains(&small);
+        let fits: Vec<&Chat> = d.chats.iter().filter(|c| named(c) || inside.is_some_and(|i| i.contains_key(&c.id))).collect();
+        let helpers = fits.iter().filter(|c| c.subagent).count();
+        let shown: Vec<&Chat> = fits.into_iter().filter(|c| self.helpers || !c.subagent).collect();
+        ui.horizontal_wrapped(|ui| {
+            let searching = find.chars().count() > 1 && inside.is_none();
+            ui.label(RichText::new(format!("{}{}", count(shown.len(), "chat"), if searching { ", still searching..." } else { "" })).weak());
+            if helpers > 0 {
+                ui.checkbox(&mut self.helpers, format!("Show {} OpenCode started itself", count(helpers, "helper chat")));
             }
         });
-        if shown == 0 {
-            ui.label("No chats match.");
+
+        let width = ui.available_width();
+        for (n, c) in shown.into_iter().enumerate() {
+            let (area, _) = ui.allocate_exact_size(egui::vec2(width, 54.0), egui::Sense::hover());
+            // Only the lines in view cost time, however long the list is.
+            if !ui.is_rect_visible(area) {
+                continue;
+            }
+            if n % 2 == 0 {
+                ui.painter().rect_filled(area, 8, ui.visuals().faint_bg_color);
+            }
+            let inner = egui::UiBuilder::new().id_salt(&c.id).max_rect(area.shrink2(egui::vec2(12.0, 4.0))).layout(egui::Layout::right_to_left(egui::Align::Center));
+            let mut line = ui.new_child(inner);
+            if line.button("Save").on_hover_text("Save this chat as a text file").clicked() {
+                let chat = c.clone();
+                self.run(move |p| core::export(p, &chat).map(|f| format!("Chat saved: {}", f.display())));
+            }
+            self.copy_button(&mut line, c);
+            if c.archived && line.add_enabled(snap.procs.is_empty(), egui::Button::new("Unarchive")).clicked() {
+                let id = c.id.clone();
+                self.run(move |p| ensure_closed().and_then(|_| extra::unarchive(p, &id)));
+            }
+            let kind = if c.archived {
+                "  (archived)"
+            } else if c.subagent {
+                "  (helper)"
+            } else {
+                ""
+            };
+            let title = RichText::new(format!("{}{kind}", c.title)).strong();
+            let quote = inside.and_then(|i| i.get(&c.id));
+            let column = |ui: &mut egui::Ui, wide: f32, top: RichText, below: String| {
+                ui.allocate_ui_with_layout(egui::vec2(wide, 44.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(wide);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(egui::Label::new(top).truncate());
+                    ui.add(egui::Label::new(RichText::new(below).small().weak()).truncate());
+                });
+            };
+            let room = line.available_width();
+            line.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let when = core::fmt_time(c.updated);
+                if room > 800.0 {
+                    column(ui, room * 0.55 - 8.0, title, quote.cloned().unwrap_or_else(|| when.clone()));
+                    column(ui, room * 0.45 - 8.0, RichText::new(short(&c.directory)), format!("{}{}", c.model, if quote.is_some() { format!("  |  {when}") } else { String::new() }));
+                } else {
+                    column(ui, room - 8.0, title, quote.cloned().unwrap_or_else(|| format!("{when}  |  {}", short(&c.directory))));
+                }
+            });
         }
     }
 }
@@ -617,12 +842,13 @@ impl App {
         }
         let mut close = false;
         let mut start = false;
+        let tall = (ui.ctx().content_rect().height() - 230.0).clamp(80.0, 520.0);
         // A box remembers its size, so each step gets its own; otherwise the short "Looking" box cuts off the result.
         let id = egui::Id::unique(("doctor", std::mem::discriminant(state)));
         look::dialog(ui.ctx(), id, 540.0, |ui| {
             // The buttons stay outside the scrolling part, so they are always in view.
             let list = |ui: &mut egui::Ui, body: &mut dyn FnMut(&mut egui::Ui)| {
-                egui::ScrollArea::vertical().max_height(380.0).min_scrolled_height(380.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     body(ui);
                 });
@@ -652,7 +878,7 @@ impl App {
                     if any && running {
                         ui.label("OpenCode will be closed first. Any answer it is writing right now stops.");
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if any {
                             start = ui.add(main_button(if running { "Close OpenCode and fix" } else { "Fix these" })).clicked();
                         }
@@ -701,6 +927,10 @@ fn needs_you(ui: &mut egui::Ui, items: &[String]) {
     }
 }
 
+fn save_backup(p: &Paths) -> Res<String> {
+    core::backup(p).map(|d| format!("Backup saved: {}", d.display()))
+}
+
 /// The window can be up to 30 s behind, so writes check again.
 fn ensure_closed() -> Res<()> {
     if system::running().is_empty() { Ok(()) } else { Err("OpenCode is running. Close it first; nothing was changed.".into()) }
@@ -728,33 +958,55 @@ impl window::App for App {
             }
         }
 
-        egui::Panel::left("pages").exact_size(178.0).resizable(false).show(ui, |ui| {
-            ui.add_space(14.0);
-            ui.label(RichText::new("OpenCode Repair").size(17.0).strong());
-            ui.add_space(12.0);
-            let missing = shared.snap.as_ref().and_then(|s| s.data.as_ref().as_ref().ok()).map_or(0, |d| d.missing.len());
-            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                for (tab, name) in [(Tab::Overview, "Overview"), (Tab::Chats, "Chats"), (Tab::Folders, "Missing folders"), (Tab::Storage, "Storage"), (Tab::Backups, "Backups")] {
-                    let mut item = egui::Button::selectable(self.tab == tab, name).min_size(egui::vec2(0.0, 34.0));
-                    if tab == Tab::Folders && missing > 0 {
-                        item = item.right_text(RichText::new(missing.to_string()).color(WARN).strong());
-                    }
-                    if ui.add(item).clicked() {
-                        self.tab = tab;
-                    }
+        if let Some(text) = shared.copy.take() {
+            ui.ctx().copy_text(text);
+        }
+
+        let missing = shared.snap.as_ref().and_then(|s| s.data.as_ref().as_ref().ok()).map_or(0, |d| d.missing.len());
+        let pages = |ui: &mut egui::Ui, current: &mut Tab| {
+            for (tab, name) in Tab::ALL {
+                let mut item = egui::Button::selectable(*current == tab, name).min_size(egui::vec2(0.0, 34.0));
+                if tab == Tab::Folders && missing > 0 {
+                    item = item.right_text(RichText::new(missing.to_string()).color(WARN).strong());
                 }
-            });
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).small().weak());
-                if shared.busy {
-                    ui.label(RichText::new("Checking...").weak());
-                } else if ui.button("Check again").clicked() {
-                    self.run(|_| Ok("Checked just now.".into()));
+                if ui.add(item).clicked() {
+                    *current = tab;
                 }
+            }
+        };
+        // A side bar would take a third of a narrow window, so the pages move to the top.
+        if ui.available_width() < 720.0 {
+            egui::Panel::top("pages-top").show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    pages(ui, &mut self.tab);
+                    if ui.add_enabled(!shared.busy, egui::Button::new("Check again")).clicked() {
+                        self.run(|_| Ok("Checked just now.".into()));
+                    }
+                });
+                ui.add_space(6.0);
             });
-        });
+        } else {
+            egui::Panel::left("pages").exact_size(190.0).resizable(false).show(ui, |ui| {
+                ui.add_space(14.0);
+                ui.label(RichText::new("OpenCode Repair").size(17.0).strong());
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    pages(ui, &mut self.tab);
+                });
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).small().weak());
+                    if shared.busy {
+                        ui.label(RichText::new("Checking...").weak());
+                    } else if ui.button("Check again").clicked() {
+                        self.run(|_| Ok("Checked just now.".into()));
+                    }
+                });
+            });
+        }
 
         if self.tab == Tab::Storage && shared.space.is_none() && !shared.want_space && !shared.busy {
             shared.want_space = true;
@@ -779,19 +1031,16 @@ impl window::App for App {
             shared.message = None;
         }
 
-        let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(24, 8));
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(if ui.available_width() < 600.0 { 12 } else { 24 }, 8));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.add_space(8.0);
-                // Long lines are hard to read on wide windows.
-                ui.set_max_width(ui.available_width().min(760.0));
+                // Fills the window. Only on very wide screens do the edges stay free, so lines remain readable.
+                let spare = (ui.available_width() - 2000.0).max(0.0) / 2.0;
+                let area = ui.available_rect_before_wrap().shrink2(egui::vec2(spare, 0.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
                 if self.tab != Tab::Overview {
-                    ui.heading(match self.tab {
-                        Tab::Chats => "Chats",
-                        Tab::Folders => "Missing folders",
-                        Tab::Storage => "Storage",
-                        _ => "Backups",
-                    });
+                    ui.heading(Tab::ALL.iter().find(|t| t.0 == self.tab).unwrap().1);
                 }
                 let busy = shared.busy;
                 match &shared.snap {
@@ -802,12 +1051,14 @@ impl window::App for App {
                         ui.add_enabled_ui(!busy, |ui| match self.tab {
                             Tab::Overview => self.overview(ui, snap),
                             Tab::Folders => self.folders(ui, snap),
-                            Tab::Chats => self.chat_list(ui, snap),
+                            Tab::Chats => self.chat_list(ui, snap, &shared.found),
+                            Tab::Activity => self.activity(ui, snap),
                             Tab::Storage => self.storage(ui, &shared.space, !snap.procs.is_empty()),
                             Tab::Backups => self.backups(ui, snap),
                         });
                     }
                 }
+                });
             });
         });
 
@@ -851,6 +1102,8 @@ fn print_check(p: &Paths) {
             println!("limit: {:?}, other providers: {}", d.limit, d.others.join(", "));
             println!("chats: {}, missing folders: {}", d.chats.len(), d.missing.len());
             println!("hidden: {}, waiting: {}", d.hidden.titles.len(), d.hidden.waiting.len());
+            println!("free models: {:?}", d.usage.free);
+            d.usage.troubles.iter().filter(|t| !t.over).for_each(|t| println!("trouble: {} ({}, {} times)", t.title, t.model, t.count));
         }
         Err(e) => println!("chats: {e}"),
     }
@@ -894,7 +1147,157 @@ fn main() -> Res<()> {
     let view = egui::ViewportBuilder::default()
         .with_title("OpenCode Repair")
         .with_inner_size([860.0, 700.0])
-        .with_min_inner_size([560.0, 400.0])
+        .with_min_inner_size([420.0, 360.0])
         .with_icon(icon);
     window::run(view, App::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::tests::{chat, msg, setup};
+    use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+
+    const SIZES: [(f32, f32); 9] = [(420.0, 360.0), (560.0, 700.0), (719.0, 500.0), (860.0, 700.0), (1100.0, 700.0), (1366.0, 720.0), (1902.0, 1142.0), (2560.0, 1400.0), (3840.0, 2100.0)];
+
+    /// Text that sticks out of the area it is drawn in.
+    fn cut_off(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(all) => all.iter().for_each(|s| cut_off(s, clip, out)),
+            egui::Shape::Text(t) => {
+                let r = t.visual_bounding_rect();
+                if r.is_positive() && (r.right() > clip.right() + 1.0 || r.left() < clip.left() - 1.0) {
+                    out.push(t.galley.text().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sample(name: &str, trouble: bool) -> App {
+        let paths = setup(name);
+        let root = paths.data.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(root.join("shop")).unwrap();
+        let db = rusqlite::Connection::open(paths.db()).unwrap();
+        let titles = ["Add a cart page", "Fix the login form", "Write the release notes for the next version, with every change since spring and a long title that does not fit", "Translate the settings page"];
+        for n in 0..40 {
+            let dir = root.join(if trouble && n % 9 == 8 { "a-project-with-a-long-name/that/was/moved/somewhere-else" } else { "shop" });
+            chat(&paths, "session_v2", &format!("c{n}"), &core::db_dir(&dir));
+            db.execute("UPDATE session_v2 SET title=?, time_updated=?, parent_id=?, path='' WHERE id=?", rusqlite::params![titles[n % 4], now() - n as i64 * 7_000_000, (n % 7 == 6).then_some("c0"), format!("c{n}")]).unwrap();
+        }
+        for n in 0..150i64 {
+            let model = ["opencode/example-free", "example/some-provider/a-very-long-model-name-with-120b-parameters:free"][(n % 4 == 3) as usize].split_once('/').unwrap();
+            let error = if trouble && n % 30 == 1 { r#","error":{"type":"provider.transport"}"# } else { "" };
+            msg(&paths, "assistant", now() - n * n * 45_000, &format!(r#"{{"model":{{"providerID":"{}","id":"{}"}},"content":[]{error}}}"#, model.0, model.1));
+        }
+        for day in 1..4 {
+            let end = now() / 86_400_000 * 86_400_000 - day * 86_400_000;
+            msg(&paths, "assistant", end - 7_200_000, &format!(r#"{{"model":{{"providerID":"opencode","id":"example-free"}},"error":{{"type":"provider.free-limit","retryAfterMs":7200000}}}}"#));
+        }
+        if trouble {
+            db.execute("UPDATE session_v2 SET project_id='global', path='x' WHERE id<'c2'", []).unwrap();
+            std::fs::write(paths.config.join("opencode.json"), "{oops").unwrap();
+        }
+        let mut snap = snapshot(&paths, Arc::new(read_data(&paths)));
+        snap.procs.clear();
+        snap.proxy = trouble;
+        if let Ok(p) = &mut snap.port {
+            (p.usage, p.fix) = (PortUse::Free, None);
+        }
+        for n in 0..3 {
+            snap.backups.push(Backup { file: "x.db".into(), name: format!("opencode-backup-20261224-12131{n}-716"), bytes: 188_000_000, saved: now() - 90_000_000 });
+        }
+        let space = Space::ALL.into_iter().zip([446_000_000, 5_000_000, 310_000_000, 0, 72_000_000]).collect();
+        let shared = Shared { snap: Some(snap), space: Some(space), ..Default::default() };
+        App::with(paths, Arc::new(Mutex::new(shared)), channel().0)
+    }
+
+    /// Draws the window without opening one. OPENCODE_REPAIR_PICTURES names a folder to keep the pictures in.
+    fn draw(app: &mut App, name: &str, size: (f32, f32), theme: egui::Theme) -> Vec<String> {
+        let ctx = egui::Context::default();
+        look::apply(&ctx);
+        ctx.set_theme(theme);
+        let mut render = EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false);
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let mut pixels = vec![[0u8; 4]; w * h];
+        let mut cut = vec![];
+        for pass in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())), focused: true, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| window::App::ui(app, ui));
+            cut.clear();
+            out.shapes.iter().for_each(|s| cut_off(&s.shape, s.clip_rect, &mut cut));
+            pixels.fill([0; 4]);
+            // Only the last pass is looked at; the others settle the layout.
+            let shapes = if pass == 2 { ctx.tessellate(out.shapes, 1.0) } else { vec![] };
+            render.render(&mut BufferMutRef::new(&mut pixels, w, h), &shapes, &out.textures_delta, 1.0);
+            out.textures_delta.clear();
+        }
+        if let Ok(dir) = std::env::var("OPENCODE_REPAIR_PICTURES") {
+            let mut file = format!("P6 {w} {h} 255\n").into_bytes();
+            file.extend(pixels.iter().flat_map(|p| [p[2], p[1], p[0]]));
+            std::fs::write(PathBuf::from(dir).join(format!("{name}-{w}.ppm")), file).unwrap();
+        }
+        cut.into_iter().map(|t| format!("{name} at {w}x{h}: {t}")).collect()
+    }
+
+    fn draw_all(name: &str, trouble: bool) {
+        let mut app = sample(name, trouble);
+        let mut cut = vec![];
+        for size in SIZES {
+            for (tab, name) in Tab::ALL {
+                app.tab = tab;
+                cut.extend(draw(&mut app, &format!("{name}-{trouble}"), size, egui::Theme::Dark));
+            }
+        }
+        assert!(cut.is_empty(), "{cut:#?}");
+    }
+
+    #[test]
+    fn every_page_fits_every_window_with_problems() {
+        draw_all("pages-trouble", true);
+    }
+
+    #[test]
+    fn every_page_fits_every_window_without_problems() {
+        draw_all("pages-fine", false);
+    }
+
+    #[test]
+    fn finds_and_copies_chats_in_the_background() {
+        let app = sample("worker", false);
+        msg(&app.paths, "user", now(), r#"{"text":"where is the blue whale"}"#);
+        let (jobs, rx) = channel();
+        let (p, s) = (app.paths.clone(), app.shared.clone());
+        s.lock().unwrap().snap = None;
+        std::thread::spawn(move || worker(p, s, rx, egui::Context::default()));
+        let wait = |ready: &dyn Fn(&Shared) -> bool| {
+            let start = Instant::now();
+            while !ready(&app.shared.lock().unwrap()) {
+                assert!(start.elapsed() < Duration::from_secs(20), "the background thread did not answer");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(&|s| s.snap.is_some());
+        jobs.send(Job::Find("Blue Whale".into())).unwrap();
+        wait(&|s| s.found.is_some());
+        assert_eq!(app.shared.lock().unwrap().found.as_ref().unwrap().1["s2"], "where is the blue whale");
+        let c = rusqlite::Connection::open(app.paths.db()).unwrap();
+        c.execute("UPDATE session_message SET session_id='c0'", []).unwrap();
+        let Ok(d) = read_data(&app.paths) else { panic!() };
+        jobs.send(Job::Copy(d.chats.iter().find(|c| c.id == "c0").unwrap().clone())).unwrap();
+        wait(&|s| s.copy.is_some());
+        assert!(app.shared.lock().unwrap().copy.as_ref().unwrap().contains("blue whale"));
+    }
+
+    #[test]
+    fn boxes_keep_their_buttons_in_view() {
+        let mut app = sample("boxes", true);
+        let mut cut = vec![];
+        for size in SIZES {
+            let plan = doctor::examine(&app.paths, &Os, |_| None);
+            app.shared.lock().unwrap().doctor = Doctor::Done(vec![("x".into(), Ok("A long result with a folder: ".to_string() + &"C:/some/long/folder/".repeat(12))); 6], plan.needs_you);
+            cut.extend(draw(&mut app, "box", size, egui::Theme::Light));
+        }
+        assert!(cut.is_empty(), "{cut:#?}");
+    }
 }

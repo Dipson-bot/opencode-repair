@@ -21,11 +21,15 @@ It is written in Rust, uses about 25 MB of memory on Windows and Linux (45 to 85
 | "database disk image is malformed" | Checks the chat database and restores a backup |
 | White screen, or settings that never save | Finds damaged settings files, with the line that is wrong |
 | OpenCode never connects behind a proxy | Spots a proxy setting that blocks its local server |
+| A model fails with a cryptic error | Says in plain words what happened and what helps |
+| You remember what was said, but not in which chat | Searches inside every chat |
+| You want to carry on in another assistant | Copies the chat, ready to paste |
+| You wonder how close the free limit is | Shows today's free answers next to the range where the limit came before |
 | You want a safety copy | Backs up chats, settings and logins, and restores them |
-| You need a chat somewhere else | Saves it as a text file |
+| You want to keep a chat | Saves it as a text file |
 
 **The free usage limit cannot be reset by any app.** OpenCode counts it on its own servers. To keep working before it ends,
-use another provider in OpenCode, or save the chat and continue it elsewhere. OpenCode 1 no longer supports the free models at
+use another provider in OpenCode, or copy the chat and continue it elsewhere. OpenCode 1 no longer supports the free models at
 all; update to OpenCode 2.
 
 ## Install

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub const GOOD: Color32 = Color32::from_rgb(46, 160, 87);
 pub const WARN: Color32 = Color32::from_rgb(214, 130, 20);
-const BRAND: Color32 = Color32::from_rgb(18, 104, 132);
+pub const BRAND: Color32 = Color32::from_rgb(18, 104, 132);
 
 fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
@@ -143,30 +143,116 @@ pub fn card(ui: &mut Ui, color: Color32, title: &str, body: impl FnOnce(&mut Ui)
     ui.add_space(6.0);
 }
 
-/// Several one-line facts in one box: name, state, and an optional button.
-pub fn rows(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    panel(ui).show(ui, |ui| {
+/// The box at the top of the overview: what is going on, and the button that helps.
+pub fn hero(ui: &mut Ui, title: &str, about: &str, button: &str) -> bool {
+    let mut clicked = false;
+    panel(ui).inner_margin(20).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        add(ui);
+        let press = |ui: &mut Ui| ui.add(main_button(button).min_size(egui::vec2(0.0, 40.0))).clicked();
+        let words = |ui: &mut Ui| {
+            ui.heading(title);
+            ui.add(egui::Label::new(RichText::new(about).weak()).wrap());
+        };
+        if ui.available_width() < 620.0 {
+            words(ui);
+            ui.add_space(4.0);
+            clicked = press(ui);
+        } else {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width() - 210.0);
+                    words(ui);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| clicked = press(ui));
+            });
+        }
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
+    clicked
 }
 
+/// One fact in a box: name, state, and an optional button.
+
 pub fn row(ui: &mut Ui, color: Color32, name: &str, state: &str, end: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(32.0);
+    let size = egui::TextStyle::Body.resolve(ui.style());
+    let text = ui.painter().layout_no_wrap(state.into(), size, Color32::WHITE).size().x;
+    let mut below = false;
+    let title = |ui: &mut Ui| {
         dot(ui, color);
         ui.allocate_ui_with_layout(egui::vec2(110.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(110.0);
             ui.label(RichText::new(name).strong());
         });
+    };
+    ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        title(ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             end(ui);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(state).weak()).truncate());
-            });
+            // A text that does not fit between the name and the button goes below them.
+            below = ui.available_width() < text;
+            if !below {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(state).weak()).truncate());
+                });
+            }
         });
     });
+    if below {
+        ui.horizontal_top(|ui| {
+            ui.add_space(19.0);
+            ui.add(egui::Label::new(RichText::new(state).weak()).wrap());
+        });
+    }
+}
+
+/// Two halves next to each other when there is room, below each other when not.
+pub fn halves(ui: &mut Ui, mut body: impl FnMut(&mut Ui, usize)) {
+    if ui.available_width() < 900.0 {
+        body(ui, 0);
+        return body(ui, 1);
+    }
+    let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 18.0);
+    ui.columns(2, |half| {
+        for (n, ui) in half.iter_mut().enumerate() {
+            ui.spacing_mut().item_spacing.x = gap;
+            // Columns stretch everything in them, buttons too.
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| body(ui, n));
+        }
+    });
+    ui.spacing_mut().item_spacing.x = gap;
+}
+
+/// One bar for each day, with its number above it.
+pub fn bars(ui: &mut Ui, values: &[(String, String, usize)]) {
+    let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 150.0), egui::Sense::hover());
+    let most = values.iter().map(|v| v.2).max().unwrap_or(0).max(1) as f32;
+    let step = area.width() / values.len() as f32;
+    let (font, weak) = (egui::FontId::proportional(12.0), ui.visuals().weak_text_color());
+    let (base, height) = (area.bottom() - 20.0, area.height() - 40.0);
+    for (n, (label, about, value)) in values.iter().enumerate() {
+        let x = area.left() + step * n as f32;
+        let slot = egui::Rect::from_x_y_ranges(x..=x + step, area.y_range());
+        let top = base - (*value as f32 / most * height).max(2.0);
+        let wide = (step * 0.7).min(46.0);
+        let color = if *value == 0 { ui.visuals().widgets.inactive.bg_fill } else { BRAND };
+        ui.painter().rect_filled(egui::Rect::from_x_y_ranges(slot.center().x - wide / 2.0..=slot.center().x + wide / 2.0, top..=base), 3, color);
+        ui.painter().text(egui::pos2(slot.center().x, area.bottom()), egui::Align2::CENTER_BOTTOM, label, font.clone(), weak);
+        if *value > 0 {
+            ui.painter().text(egui::pos2(slot.center().x, top - 3.0), egui::Align2::CENTER_BOTTOM, value.to_string(), font.clone(), ui.visuals().text_color());
+        }
+        let hover = ui.interact(slot, ui.scope_id().with(("bar", n)), egui::Sense::hover());
+        hover.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, about));
+        hover.on_hover_text(about);
+    }
+}
+
+/// How far along something is, from 0 to 1.
+pub fn meter(ui: &mut Ui, part: f32, color: Color32) {
+    let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+    ui.painter().rect_filled(area, 4, ui.visuals().widgets.inactive.bg_fill);
+    let full = egui::Rect::from_min_size(area.min, egui::vec2((area.width() * part.clamp(0.0, 1.0)).max(8.0), 8.0));
+    ui.painter().rect_filled(full, 4, color);
 }
 
 pub fn bullet(ui: &mut Ui, color: Color32, text: &str) {
@@ -182,7 +268,7 @@ pub fn bullet(ui: &mut Ui, color: Color32, text: &str) {
 pub fn dialog(ctx: &egui::Context, id: egui::Id, width: f32, body: impl FnOnce(&mut Ui)) -> egui::ModalResponse<()> {
     let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(22).corner_radius(12);
     egui::Modal::new(id).frame(frame).show(ctx, |ui| {
-        ui.set_width(width);
+        ui.set_width(width.min(ctx.content_rect().width() - 70.0));
         body(ui);
     })
 }

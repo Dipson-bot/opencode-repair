@@ -1,17 +1,16 @@
-OpenCode Repair is now a desktop app for Windows, macOS and Linux. It replaces the Python version, needs nothing else installed,
-and uses about 25 MB of memory on Windows and Linux (45 to 85 MB on a Mac).
+The window now adapts to its size, from a small corner of the screen to a 4K monitor: two columns when there is room, and the menu
+at the top when it is narrow.
 
-**Find and fix problems** checks everything in one click and shows you the list before it changes anything. It can:
+**New**
 
-- bring back older chats that disappeared after the update to OpenCode 2 ([#49827](https://github.com/anomalyco/opencode/issues/49827))
-- fix "An error occurred while starting the local server" and "port is already in use"
-- shrink the chat database and delete leftover files that fill the disk
-- repair damaged desktop settings that cause a white screen
+- **Activity:** your answers per day, the models you used, and every recent error explained in plain words with what helps
+- **Free models today:** how many free answers you used, next to the range where the free limit came before
+- **Search inside chats:** finds a chat by anything said in it, not only by its title
+- **Copy a chat:** puts it on the clipboard so you can carry on in another assistant, for example when the free limit is reached
+- **Last backup:** the overview shows how old it is, with a button to make a new one
+- **Find and fix problems** also lists models that failed today and have not answered since
 
-There are also pages to reconnect moved project folders, save a chat as a file, free up space, back up, restore, and check the chat
-database for damage. When the free usage limit is reached, the app shows when it ends and notifies you. It cannot reset the limit.
-
-On a computer without a desktop, run `opencode-repair --fix`.
+OpenCode counts the free limit on its own servers, so this app cannot reset it.
 
 **First start:** the app is not signed. On Windows, choose More info > Run anyway. On a Mac, open System Settings > Privacy & Security
 and choose Open Anyway.

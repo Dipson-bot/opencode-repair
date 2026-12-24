@@ -166,6 +166,7 @@ pub struct Backup {
     pub file: PathBuf,
     pub name: String,
     pub bytes: u64,
+    pub saved: i64,
 }
 
 /// Every chat database copy this app made, newest first.
@@ -179,7 +180,9 @@ pub fn backups(p: &Paths) -> Vec<Backup> {
             let file = if path.is_dir() { path.join("opencode.db") } else { path.clone() };
             let meta = fs::metadata(&file).ok().filter(|_| file.extension().is_some_and(|x| x == "db"))?;
             let name = path.file_stem()?.to_string_lossy().into_owned();
-            Some((meta.modified().ok()?, Backup { file, name, bytes: meta.len() }))
+            let time = meta.modified().ok()?;
+            let saved = chrono::DateTime::<chrono::Local>::from(time).timestamp_millis();
+            Some((time, Backup { file, name, bytes: meta.len(), saved }))
         })
         .collect();
     out.sort_by_key(|(t, _)| std::cmp::Reverse(*t));

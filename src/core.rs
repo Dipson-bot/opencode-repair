@@ -4,7 +4,7 @@ use crate::extra;
 use chrono::{Local, TimeZone};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -318,6 +318,8 @@ pub fn backup(p: &Paths) -> Res<PathBuf> {
 
 // ---------------------------------------------------------------- export
 
+const SUMMARY: &str = "## Summary of the earlier conversation";
+
 fn quote(text: &str) -> String {
     text.replace('\n', "\n> ")
 }
@@ -326,11 +328,12 @@ fn html(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn part_md(part: &Value) -> String {
+/// `full` includes the model's reasoning.
+fn part_md(part: &Value, full: bool) -> String {
     let text = part["text"].as_str().unwrap_or("").trim();
     match part["type"].as_str().unwrap_or("") {
         "text" if part["ignored"] != true && !text.is_empty() => format!("\n\n{text}"),
-        "reasoning" if !text.is_empty() => {
+        "reasoning" if full && !text.is_empty() => {
             let first: String = text.lines().next().unwrap_or("").chars().take(120).collect();
             format!("\n\n<details><summary>reasoning: {}</summary>\n\n> {}\n\n</details>", html(&first), quote(text))
         }
@@ -352,7 +355,7 @@ fn heading(user: bool, provider: &Value, model: &Value) -> String {
     }
 }
 
-fn messages_v2(c: &Connection, id: &str) -> Res<Vec<String>> {
+fn messages_v2(c: &Connection, id: &str, full: bool) -> Res<Vec<String>> {
     let mut out = vec![];
     let mut q = c.prepare("SELECT type, data FROM session_message WHERE session_id=? ORDER BY seq").map_err(e)?;
     let rows = q.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(e)?;
@@ -370,10 +373,10 @@ fn messages_v2(c: &Connection, id: &str) -> Res<Vec<String>> {
                     body += &format!("\n\n*[file: {}]*", f["name"].as_str().unwrap_or("attachment"));
                 }
             }
-            "assistant" => body = d["content"].as_array().into_iter().flatten().map(part_md).collect(),
+            "assistant" => body = d["content"].as_array().into_iter().flatten().map(|x| part_md(x, full)).collect(),
             "compaction" => {
                 if let Some(t) = d["summary"].as_str().filter(|t| !t.trim().is_empty()) {
-                    out.push(format!("## Summary of the earlier conversation\n\n{}\n", t.trim()));
+                    out.push(format!("{SUMMARY}\n\n{}\n", t.trim()));
                 }
             }
             _ => {}
@@ -385,14 +388,14 @@ fn messages_v2(c: &Connection, id: &str) -> Res<Vec<String>> {
     Ok(out)
 }
 
-fn messages_v1(c: &Connection, id: &str) -> Res<Vec<String>> {
+fn messages_v1(c: &Connection, id: &str, full: bool) -> Res<Vec<String>> {
     let mut parts: BTreeMap<String, String> = BTreeMap::new();
     let mut q = c.prepare("SELECT message_id, data FROM part WHERE session_id=? ORDER BY time_created, id").map_err(e)?;
     let rows = q.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(e)?;
     for row in rows {
         let (msg, data) = row.map_err(e)?;
         if let Ok(d) = serde_json::from_str::<Value>(&data) {
-            *parts.entry(msg).or_default() += &part_md(&d);
+            *parts.entry(msg).or_default() += &part_md(&d, full);
         }
     }
     let mut out = vec![];
@@ -408,15 +411,43 @@ fn messages_v1(c: &Connection, id: &str) -> Res<Vec<String>> {
     Ok(out)
 }
 
-pub fn export(p: &Paths, chat: &Chat) -> Res<PathBuf> {
+fn messages(p: &Paths, chat: &Chat, full: bool) -> Res<Vec<String>> {
     let c = open_ro(p)?;
-    let mut msgs = if has_table(&c, "session_message") { messages_v2(&c, &chat.id)? } else { vec![] };
+    let mut msgs = if has_table(&c, "session_message") { messages_v2(&c, &chat.id, full)? } else { vec![] };
     if msgs.is_empty() && has_table(&c, "message") {
-        msgs = messages_v1(&c, &chat.id)?;
+        msgs = messages_v1(&c, &chat.id, full)?;
     }
-    if msgs.is_empty() {
-        return Err("That chat has no messages to save.".into());
+    if msgs.is_empty() { Err("That chat has no messages.".into()) } else { Ok(msgs) }
+}
+
+/// The chat as one message for another assistant: how it began, any summary, and as much of the end as fits.
+pub fn handoff(p: &Paths, chat: &Chat, room: usize) -> Res<String> {
+    let mut msgs = messages(p, chat, false)?;
+    let mut size = 0;
+    let fits = msgs.iter().rev().take_while(|m| { size += m.len(); size <= room }).count().max(1);
+    let late = msgs.split_off(msgs.len() - fits);
+    let mut text = format!(
+        "Continue this conversation, which started in another coding assistant. Read it, look at the current files, and carry on where it stopped.\n\nProject folder: {}\nTitle: {}\n",
+        chat.directory, chat.title
+    );
+    if let Some(first) = msgs.first() {
+        let summary = msgs.iter().skip(1).rfind(|m| m.starts_with(SUMMARY));
+        for m in [Some(first), summary].into_iter().flatten() {
+            text += "\n";
+            text.extend(m.chars().take(room / 4));
+        }
+        text += &format!("\n[{} left out here]\n", count(msgs.len(), "earlier message"));
     }
+    for m in late {
+        text += "\n";
+        // Only a single huge message can be longer than the room; its end matters most.
+        text.extend(m.chars().skip(m.chars().count().saturating_sub(room)));
+    }
+    Ok(text)
+}
+
+pub fn export(p: &Paths, chat: &Chat) -> Res<PathBuf> {
+    let msgs = messages(p, chat, true)?;
     let text = format!(
         "# {}\n\n- Folder: `{}`\n- Model: `{}`\n- Created: {}  |  Updated: {}\n\n{}",
         chat.title,
@@ -433,6 +464,50 @@ pub fn export(p: &Paths, chat: &Chat) -> Res<PathBuf> {
     let file = dir.join(format!("{}-{tail}.md", clean.trim_matches([' ', '.'])));
     fs::write(&file, text).map_err(e)?;
     Ok(file)
+}
+
+/// Chats whose messages contain the text, each with the words around it.
+pub fn search(p: &Paths, find: &str) -> Res<HashMap<String, String>> {
+    // One letter for one letter, so positions stay the same as in the original.
+    let lower = |t: &str| t.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<String>();
+    let find = lower(find.trim());
+    let mut out = HashMap::new();
+    if find.is_empty() {
+        return Ok(out);
+    }
+    // The database can rule out most messages by one plain word; quotes and accents are stored in other ways.
+    let word = find.split(|c: char| !c.is_ascii_alphanumeric()).max_by_key(|w| w.len()).unwrap_or("");
+    let like = format!("%{word}%");
+    let c = open_ro(p)?;
+    for (table, sql) in [
+        ("session_message", "SELECT session_id, data FROM session_message WHERE type IN ('user','assistant','compaction') AND data LIKE ? ORDER BY time_created DESC"),
+        ("part", "SELECT session_id, data FROM part WHERE data LIKE ? ORDER BY time_created DESC"),
+    ] {
+        if !has_table(&c, table) {
+            continue;
+        }
+        let mut q = c.prepare(sql).map_err(e)?;
+        let mut rows = q.query([&like]).map_err(e)?;
+        while let Some(r) = rows.next().map_err(e)? {
+            let id: String = r.get(0).map_err(e)?;
+            if out.contains_key(&id) {
+                continue;
+            }
+            let Ok(d) = serde_json::from_str::<Value>(r.get_ref(1).map_err(e)?.as_str().map_err(e)?) else { continue };
+            let inner = d["content"].as_array().into_iter().flatten().filter(|x| x["type"] == "text").map(|x| &x["text"]);
+            let own = [&d["text"], &d["summary"]].into_iter().filter(|_| d["type"].is_null() || d["type"] == "text");
+            for text in own.chain(inner).filter_map(Value::as_str) {
+                let low = lower(text);
+                if let Some(at) = low.find(&find) {
+                    let at = low[..at].chars().count();
+                    let near: String = text.chars().skip(at.saturating_sub(40)).take(200).collect();
+                    out.insert(id, near.split_whitespace().collect::<Vec<_>>().join(" "));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- free usage limit
@@ -630,7 +705,6 @@ pub fn fix_port(p: &Paths, fix: &PortFix) -> Res<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     pub struct Fake(pub HashMap<u16, PortUse>, pub u32);
     impl System for Fake {
@@ -674,7 +748,7 @@ pub mod tests {
             .unwrap();
     }
 
-    fn msg(p: &Paths, kind: &str, at: i64, data: &str) {
+    pub fn msg(p: &Paths, kind: &str, at: i64, data: &str) {
         Connection::open(p.db())
             .unwrap()
             .execute("INSERT INTO session_message VALUES('m','s2',?1,?2,?2,?2,?3)", params![kind, at, data])
@@ -736,6 +810,31 @@ pub mod tests {
         assert!(v2.contains("## You\n\nhello there\n\n*[file: a.png]*") && v2.contains("## Assistant  (`p/m`)\n\nhi") && v2.contains("tool: glob"));
         assert!(!v2.contains("SECRETBASE64"));
         assert!(get("s1").contains("## You\n\nold chat"));
+
+        // Both formats are searched, in the text only.
+        let found = |t: &str| search(&p, t).unwrap();
+        assert_eq!(found("HELLO there")["s2"], "hello there");
+        assert_eq!(found("old").keys().collect::<Vec<_>>(), ["s1"]);
+        assert!(found("SECRETBASE64").is_empty() && found("providerID").is_empty() && found(" ").is_empty());
+        msg(&p, "user", 3, r#"{"text":"Größe \"ÜBER\" alles 修复"}"#);
+        assert_eq!(found("\"über\"").len() + found("修复").len(), 2);
+    }
+
+    #[test]
+    fn handoff_keeps_the_start_the_summary_and_the_end() {
+        let p = setup("handoff");
+        chat(&p, "session_v2", "s2", "/x");
+        msg(&p, "user", 1, r#"{"text":"build a shop"}"#);
+        msg(&p, "assistant", 2, r#"{"content":[{"type":"reasoning","text":"secret thoughts"},{"type":"text","text":"middle part"}]}"#);
+        msg(&p, "compaction", 3, r#"{"summary":"cart is done"}"#);
+        msg(&p, "user", 4, &serde_json::json!({ "text": "z".repeat(300) }).to_string());
+        let c = &chats(&open_ro(&p).unwrap()).unwrap()[0];
+        let all = handoff(&p, c, 10_000).unwrap();
+        assert!(all.contains("middle part") && !all.contains("secret thoughts") && !all.contains("left out"));
+        let short = handoff(&p, c, 320).unwrap();
+        assert!(short.contains("build a shop") && short.contains("cart is done") && short.contains("zzz") && !short.contains("middle part"), "{short}");
+        assert!(short.contains("3 earlier messages left out"));
+        assert!(handoff(&p, c, 100).unwrap().matches('z').count() < 101);
     }
 
     #[test]

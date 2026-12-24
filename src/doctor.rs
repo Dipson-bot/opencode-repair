@@ -91,6 +91,12 @@ fn examine_chats(p: &Paths, plan: &mut Plan) -> Res<()> {
             "The free usage limit is reached. The Overview shows when it ends; until then, pick a model from another provider.".into()
         });
     }
+    for t in crate::usage::read(&c, now).unwrap_or_default().troubles {
+        // The limit has its own line above; older or solved errors are on the Activity page.
+        if !t.over && now - t.last < 24 * 3_600_000 && t.title != "Free usage limit" {
+            plan.needs_you.push(format!("{} ({}): {}", t.title, t.model, t.advice));
+        }
+    }
     let empty = extra::measure_one(p, Space::Empty);
     if empty >= WORTH_SHRINKING {
         plan.fixes.push((Fix::Clean(Space::Empty), format!("Shrink the chat database by about {}, without removing chats", extra::size_text(empty))));

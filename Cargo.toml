@@ -1,6 +1,6 @@
 [package]
 name = "opencode-repair"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Repairs, backs up and rescues OpenCode chats on Windows, macOS and Linux"
 
@@ -32,3 +32,7 @@ strip = true
 # Drawing speed matters more than size here.
 [profile.release.package.hdrshot-egui-backend]
 opt-level = 3
+
+# The tests draw every page at many sizes.
+[profile.dev.package."*"]
+opt-level = 2
