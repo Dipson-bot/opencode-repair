@@ -1,5 +1,5 @@
 OpenCode Repair is now a desktop app for Windows, macOS and Linux. It replaces the Python version, needs nothing else installed,
-and uses about 25 MB of memory on Windows and Linux (50 to 80 MB on a Mac).
+and uses about 25 MB of memory on Windows and Linux (45 to 85 MB on a Mac).
 
 **Find and fix problems** checks everything in one click and shows you the list before it changes anything. It can:
 
