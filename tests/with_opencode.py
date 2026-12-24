@@ -16,7 +16,11 @@ for d in (project, home / "tmp", home / "roaming", home / "config" / "opencode")
 
 
 def oc(*args):
-    r = subprocess.run([opencode, *args], cwd=project, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
+    command = [opencode, *args]
+    if os.name == "nt":
+        # npm's launcher is a .cmd file, where an unquoted & would start a second command.
+        command = " ".join(f'"{a}"' for a in command)
+    r = subprocess.run(command, cwd=project, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
     assert r.returncode == 0, f"opencode {args}: {r.stdout[-800:]} {r.stderr[-800:]}"
     return r.stdout
 

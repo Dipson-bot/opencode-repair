@@ -331,7 +331,7 @@ impl App {
             }
             if let Ok(d) = &*snap.data {
                 if !limited {
-                    row(ui, GOOD, "Free models", "No usage limit right now. If you hit one, the time left shows here.", |_| {});
+                    row(ui, GOOD, "Free models", "No usage limit right now.", |_| {});
                 }
                 let size = size_text(std::fs::metadata(self.paths.db()).map_or(0, |m| m.len()));
                 row(ui, Color32::GRAY, "Chats", &format!("{} saved, {size} on disk", d.chats.len()), |ui| {

@@ -8,7 +8,7 @@ automatically. Anything with more than one possible answer is left to you.
 
 ![The overview page](assets/overview.png)
 
-It is written in Rust, uses about 25 MB of memory, and rests while you are not looking at it.
+It is written in Rust, uses about 25 MB of memory on Windows and Linux (50 to 80 MB on a Mac), and rests while you are not looking at it.
 
 | What you see | What the app does |
 |---|---|

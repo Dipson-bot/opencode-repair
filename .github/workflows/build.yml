@@ -49,6 +49,17 @@ jobs:
             Linux) cp target/release/opencode-repair README.md dist; tar czf ${{ matrix.name }} -C dist . ;;
             macOS) ./assets/mac-app.sh target/release/opencode-repair "dist/OpenCode Repair.app"; ditto -c -k --keepParent "dist/OpenCode Repair.app" ${{ matrix.name }} ;;
           esac
+      - name: The download itself works
+        run: |
+          mkdir unpacked
+          case "$RUNNER_OS" in
+            Windows) 7z x -ounpacked ${{ matrix.name }} >/dev/null; "unpacked/OpenCode Repair.exe" --check | cat ;;
+            Linux) tar xzf ${{ matrix.name }} -C unpacked; unpacked/opencode-repair --check ;;
+            macOS)
+              ditto -x -k ${{ matrix.name }} unpacked; app="unpacked/OpenCode Repair.app"
+              codesign --verify --strict "$app"; "$app/Contents/MacOS/opencode-repair" --check
+              open "$app"; sleep 5; pgrep -fl "OpenCode Repair.app/Contents/MacOS/opencode-repair" ;;
+          esac
       - uses: actions/upload-artifact@v4
         with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}" }
       - if: always()
